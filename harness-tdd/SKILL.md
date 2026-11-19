@@ -25,4 +25,4 @@ Before adding a new integration test, check whether an existing scenario can be 
 
 ## E2E tests
 
-If there are Web UI and Electron desktop UI scenario, follow the E2E testing instructions in `references/e2e-test-category.md` in the root directory in this skill.
+If there is a Web UI scenario (including an Electron renderer reachable as a URL), follow the E2E testing instructions in `references/e2e-test-category.md` in the root directory in this skill, using ego-browser.

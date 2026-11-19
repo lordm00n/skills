@@ -1,80 +1,77 @@
 # E2E testing category
 
-Use E2E tests only when the change affects Web UI or Electron desktop UI behavior. Do not add or run E2E tests for pure backend logic, CLI behavior, library code, data transforms, or other changes that can be covered by unit or integration tests.
+Use E2E tests only when the change affects Web UI behavior. Do not add or run E2E tests for pure backend logic, CLI behavior, library code, data transforms, or other changes that can be covered by unit or integration tests.
 
 ## Tooling
 
-Use `agent-browser` CLI for every E2E test.
+Use `ego-browser` for every E2E test. Do not use `agent-browser`.
 
-Verify the installed version before starting. The Chrome remote-debugging approval wait described below requires agent-browser 0.39.0 or newer:
-
-```bash
-agent-browser --version
-```
-
-If a command fails unexpectedly, run `agent-browser doctor` before retrying.
-
-Before testing a Web UI, load the current browser workflow guide:
+Before any browser task, run:
 
 ```bash
-agent-browser skills get core
+ego-browser skill
 ```
 
-Before testing an Electron desktop UI, load the Electron-specific guide:
+Follow the printed guide for the installed ego lite version where it differs from remembered usage. If the final line `[ego-browser:skill] end of guide` is missing, the output was truncated: save it to a file and read it in parts, for example `ego-browser skill > "$TMPDIR/ego-browser-skill.md"`.
+
+If `ego-browser` is not found or `skill` is an unknown command, read `references/install.md` in the ego-browser skill directory and follow its link for your operating system.
+
+Ego-browser is not driven by per-action CLI subcommands. Pass a JavaScript script to the embedded Node runtime:
 
 ```bash
-agent-browser skills get electron
+ego-browser nodejs <<'EOF'
+const task = await taskSpace("inspect example page");
+const page = task.page("p1");
+await page.goto("https://example.com");
+console.log(await page.snapshot());
+EOF
 ```
 
-The CLI serves skill content matching the installed version, so always follow the loaded guide where it differs from remembered usage.
+Constraints that follow from this model:
 
-## Session and connection
+- The script runs in Node.js, not in the web page. Browser-side JavaScript belongs inside `page.evaluate()`; do not use page globals such as `window` or `document` in the script itself.
+- Use only the TaskSpace, Page, FileChooser, mouse, and keyboard APIs printed by `ego-browser skill`. Do not guess Playwright-style methods such as `locator()`, `getByRole()`, `context()`, or `expect()`, and do not import Playwright or launch another browser. When no listed API covers an operation, use `page.evaluate()` or `page.cdp()`.
+- Scripts do not run in your shell's working directory and do not inherit its environment variables. Write every input (URLs, credentials the user gave, file paths) directly into the script, and use absolute paths for every file it reads or writes.
+- Every invocation starts a new Node.js process: JavaScript variables do not persist between invocations, but task spaces, tabs, and Page labels do.
 
-Always use your own named session for the whole task. The default (unnamed) session is a single browser shared with every other agent on the machine and persists across conversations, so working in it can hijack another agent's page or something the human left open.
+## Task space and connection
 
-Before the first browser command, check for an existing session that can be reused:
+One user goal keeps one TaskSpace across replies while that space exists. Never create a new TaskSpace to recover from a stuck, blocked, or timed-out page; recover within the existing space, and if it cannot continue, stop and ask the user.
 
-```bash
-agent-browser session list
+Begin the first script of each reply by choosing the space: create a new space with a descriptive goal name for a new goal, or resume the space printed by your last reply about the same goal (prefer its numeric id once you have it):
+
+```js
+const SPACE_ID = null; // numeric id printed earlier for this goal, or null for a new goal
+const entry =
+  SPACE_ID === null
+    ? undefined
+    : (await listTaskSpaces()).find((s) => s.id === SPACE_ID);
+const task = !entry
+  ? await taskSpace("descriptive goal name")
+  : entry.ownership === "user"
+    ? await claimTaskSpace(SPACE_ID)
+    : entry.ownership === "agentDelegatedToUser"
+      ? await takeOverTaskSpace(SPACE_ID)
+      : await taskSpace(SPACE_ID);
+const page =
+  (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+console.log({ taskSpaceId: task.spaceId, page: page.label });
 ```
 
-If a suitable active session already exists for this task, reuse it by setting `AGENT_BROWSER_SESSION` to its name. Otherwise derive a new stable session id:
+Notes:
 
-```bash
-export AGENT_BROWSER_SESSION="$(agent-browser session id --scope worktree --prefix e2e)"
+- A new task space starts with Page `p1`; navigate it with `goto()` instead of opening a new Page for every URL. Reuse Pages and close Agent-created Pages with `page.close()`; never close user-created or unknown-origin tabs.
+- ego-browser runs in the user's ego lite browser and can use websites the user is already logged into, so no separate attach step, remote-debugging approval, or dedicated debugging profile is needed. Do not inspect or select browser profiles unless the user explicitly requests a particular profile.
+- When the user must act in the browser (login without credentials they gave, CAPTCHA, 2FA, permission prompts), call `await task.handOff()`, end the round, and explain what they should do. Do not guess credentials or work around it. After they confirm, resume the same space with `takeOverTaskSpace(<id>)`.
+
+End each reply's browser work with `finish()` in a separate last script, run only after earlier output shows the test is done:
+
+```js
+const task = await taskSpace(7); // the taskSpaceId printed earlier in this reply
+await task.finish({ keep: [] });
 ```
 
-Keep the same session for every command in the task.
-
-Attach only once. `--auto-connect` and `--cdp` are connection setup for the first command in a session, not flags to repeat on every command. After a session is attached, later commands in that session run against the same browser without a connection flag. Repeating `--auto-connect` can trigger another Chrome remote-debugging approval prompt and can create a competing session.
-
-Choose the connection mode once, in this order of preference:
-
-1. **Reuse**: an already attached named session (see above) needs no new connection at all.
-2. **Managed browser (default)**: when the test does not need the user's existing login state, let agent-browser launch its own browser. No Chrome approval prompt is involved:
-
-   ```bash
-   agent-browser open <url>
-   ```
-
-3. **Attach to the user's running Chrome (`--auto-connect`)**: only when the test needs the login state of the Chrome the user already has open. This is a single, standalone human-intervention boundary:
-   - Before running it, tell the user that Chrome may show an "Allow debugging this browser?" prompt and that they should click **Allow** promptly. On agent-browser 0.39.0+ the handshake is held open for about 20 seconds; on older versions it gave up after about 2 seconds, before a human could react.
-   - Make sure Chrome is already running and that "Allow remote debugging for this browser instance" is enabled at `chrome://inspect/#remote-debugging`.
-   - Run exactly one attach attempt, for example `agent-browser --auto-connect open <url>`. Do not silently retry a failed attach: each new attempt shows the prompt again. If it fails, ask the user whether they approved the prompt (or are ready to), then retry once.
-   - There is no supported way to approve this prompt automatically. It is a Chrome security gate shown before the debugging connection exists, so the debugging client cannot click it.
-4. **Dedicated debugging profile (`--cdp`)**: when the test needs a persistent login state but must run unattended or repeatedly, start a separate Chrome yourself with a non-default data directory and connect to its port. A Chrome started this way shows no approval prompt, and the wait for the port can be as long as needed:
-
-   ```bash
-   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
-     --remote-debugging-port=9222 \
-     --user-data-dir="$HOME/.chrome-debug-profile" \
-     <url>
-   agent-browser --cdp 9222 open <url>
-   ```
-
-   Since Chrome 136, `--remote-debugging-port` is ignored for the default Chrome data directory, so the non-default `--user-data-dir` is required. Log in once inside this dedicated profile and reuse it across runs. Note that a remote debugging port exposes full browser control on localhost: only use it on a trusted machine, and close this Chrome when done.
-
-When several sessions share one Chrome over `--cdp <port>`, add `--pin-tab` to the first command of each session so each session sticks to its own tab.
+Default to `keep: []`. Keep only the result Page (for example `keep: ["p2"]`) when the user explicitly asks, or when the result must remain in the browser for them to view or continue. Do not call `finish()` when the task stops for user control or an error.
 
 ## Screenshot output
 
@@ -94,26 +91,41 @@ e2e/<subject>-<YYYY-MM-DD>/02-after-action.png
 e2e/<subject>-<YYYY-MM-DD>/03-success.png
 ```
 
-Capture screenshots at key states: before the interaction, after important user actions, and at the success or failure state that proves the behavior.
+`page.screenshot()` requires an absolute `path` and rejects relative paths, so resolve the project root to an absolute path before writing the script and create the screenshot directory first (for example with `mkdir -p` in the shell, or `node:fs/promises` inside the script):
+
+```js
+await page.screenshot({ path: "/absolute/project/e2e/<subject>-<YYYY-MM-DD>/01-before.png" });
+```
+
+Capture screenshots at key states: before the interaction, after important user actions, and at the success or failure state that proves the behavior. Inspect each screenshot with an image-viewing tool. If `page.screenshot()` fails with `EGO_PAGE_UNRESPONSIVE`, retry at most once.
 
 ## Web UI flow
 
 1. Start the application if it is not already running.
-2. Set up the named session and connection as described above (reuse first, attach at most once).
-3. Open the target page (if the attach command did not already open it) with `agent-browser open <url>`.
-4. Create the screenshot directory and capture the initial state, for example `agent-browser screenshot e2e/<subject>-<YYYY-MM-DD>/01-before.png`.
-5. Use `agent-browser snapshot -i` to find interactive elements.
-6. Interact with the UI using refs from the latest snapshot, such as `click`, `fill`, `press`, or `select`.
-7. Re-run `agent-browser snapshot -i` after navigation, form submits, modal opens, or dynamic re-renders because refs become stale after page changes.
-8. Capture key intermediate and final screenshots in the same screenshot directory.
-9. When the E2E check is complete, close only your own session with `agent-browser close` if no other task needs it. Never use `close --all` unless every session on the machine is yours to close. Browsers attached through `--cdp` or `--auto-connect` are externally owned and are not killed by closing the session.
+2. Run `ego-browser skill`, then create or resume the task space for this goal as described above, and note the printed `taskSpaceId` and Page label.
+3. Navigate with `page.goto(<url>)`, then wait for an observable condition (`waitForLoadState()`, `waitForSelector()`, `waitForURL()`, or `waitForFunction()`) instead of a fixed delay.
+4. Create the screenshot directory and capture the initial state with an absolute path, for example `01-before.png`.
+5. Take a `page.snapshot()` to find interactive elements. Prefer semantic selectors and snapshot refs (`@21`, `text=...`, `loc=role:...`, `loc=css:...`); use screenshots with mouse/keyboard coordinates only when useful DOM semantics are unavailable.
+6. Interact with the UI using methods from the latest snapshot, such as `page.click()`, `page.fill()`, `page.press()`, or `page.selectOption()`. When the current state is enough to plan several actions, complete them in one script invocation, keep the wait for the final expected state and the next snapshot in that same invocation, and print the snapshot last.
+7. Re-snapshot after navigation, form submits, modal opens, or dynamic re-renders, because refs become stale after page changes. If an action does not produce the expected result, inspect the current page before retrying; do not blindly repeat it or immediately fall back to coordinates or raw CDP.
+8. Capture key intermediate and final screenshots in the same screenshot directory, and verify the success or failure state from the snapshot or screenshot before finishing. Once the page clearly shows the expected result, stop; do not re-confirm it through multiple surfaces.
+9. Finish with `task.finish({ keep: [] })` in a separate last script, unless the result Page must stay open for the user.
 
-## Electron desktop UI flow
+Example round:
 
-1. Load `agent-browser skills get electron` before starting.
-2. Set up a named session as described above, then connect to the Electron app once, using the Electron guide's current instructions.
-3. Use `agent-browser snapshot -i` to inspect the current window.
-4. Interact with visible UI elements through `agent-browser` commands in the same session, without repeating the connection setup.
-5. Re-snapshot after each window change, navigation, dialog, or dynamic re-render.
-6. Capture key screenshots into `e2e/<subject>-<YYYY-MM-DD>/` using the same naming pattern as Web UI tests.
-7. Close only your own session when done, and record the tested app/window state in the final response so the user can connect the screenshots to the scenario.
+```bash
+ego-browser nodejs <<'EOF'
+const task = await taskSpace("verify login flow");
+const page = task.page("p1");
+await page.goto("http://localhost:3000/login");
+await page.screenshot({ path: "/absolute/project/e2e/login-2026-01-01/01-before.png" });
+console.log(await page.snapshot());
+EOF
+```
+
+## Electron desktop UI
+
+ego-browser automates Chromium web pages; it does not automate native Electron windows, trays, or native dialogs.
+
+- If the Electron app's renderer is reachable as a URL (for example a dev server), test that URL with ego-browser following the Web UI flow above, and record in the final response that only the renderer was covered, not the native window shell.
+- If the scenario requires the native Electron window and no renderer URL is available, do not substitute another browser tool. Use the app's own Electron test harness if the project has one; otherwise stop and tell the user ego-browser cannot cover that scenario.
