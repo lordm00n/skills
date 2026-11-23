@@ -1,0 +1,47 @@
+{
+  "skill_name": "mysql-schema-design",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "帮我设计一个 MySQL 建表方案：短视频平台的视频表。需求：首页信息流高频查询某 UP 主已发布的视频列表（按发布时间倒序分页）；视频简介最长 5000 字，只在视频详情页看；播放量每秒被更新很多次；运营和 UP 主会在后台同时编辑视频标题/简介；同一个 UP 主不能有两个同名视频。预计三年 8000 万行。给出建表 DDL 和设计说明。",
+      "expected_output": "Split large infrequent description and hot view_count out of the hot main table; trend-increasing meaningless PK; version/revision optimistic lock with CAS + affected-rows check for backend concurrent editing; composite index serving the feed query; UNIQUE(author_id,title) in DB; smallest fitting types, NOT NULL, utf8mb4/InnoDB baseline columns.",
+      "files": [],
+      "expectations": [
+        "DDL uses a BIGINT UNSIGNED AUTO_INCREMENT (or trend-increasing) PK with no business meaning",
+        "Large description field is in a separate side table (or explicitly justified), not in the hot main table",
+        "Play/view count is isolated from the main row or updated atomically, not read-modify-write on the main row",
+        "A version or revision column exists on the editable main table with a CAS update example and affected-rows/conflict handling",
+        "A composite index serves the author+status+time feed query with correct column order",
+        "Same-author duplicate title is prevented by a UNIQUE index in the DB, not app-level checking"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "评审这张 MySQL 表并给出修改后的 DDL：CREATE TABLE user_account (phone VARCHAR(11) PRIMARY KEY, nickname VARCHAR(64), avatar_blob MEDIUMBLOB, tags VARCHAR(500) COMMENT '标签,逗号分隔', balance FLOAT NOT NULL DEFAULT 0, ext1 VARCHAR(200), ext2 VARCHAR(200), deleted_at DATETIME NULL, created_at DATETIME); 业务背景：手机号注册时在应用层先查再插防重复；客服和用户都会改昵称等资料；头像要存图片；余额是钱包金额；表预计 5000 万行。",
+      "expected_output": "Severity-ordered review flagging: phone as business PK, avatar BLOB in hot table, comma-joined tags, FLOAT money, ext1/ext2 junk fields, app-only uniqueness, soft-delete pollution, missing optimistic lock for concurrent profile edits; revised DDL fixing all of them.",
+      "files": [],
+      "expectations": [
+        "Flags phone as business-meaning PK and replaces it with a surrogate AUTO_INCREMENT PK plus UNIQUE index on phone",
+        "Flags FLOAT for money/balance and changes it to DECIMAL",
+        "Flags avatar BLOB stored in the table and moves it to object-storage reference (URL/key column)",
+        "Flags comma-joined tags and ext1/ext2 junk fields with concrete replacements or removal",
+        "Flags soft-delete (deleted_at) cost or requires audit justification, accounting for its effect on the unique phone index",
+        "Adds version/revision optimistic locking (or equivalent CAS) for concurrent profile editing",
+        "Provides revised DDL, not only prose comments"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "给 MySQL 设计两张表：1) 支付流水表，只写入、永不修改，要能按用户查最近流水；2) SKU 库存表，下单时扣减库存，QPS 很高，经常扣到 0。顺便说一下这两张表要不要加 revision 做乐观锁，给出 DDL 和理由。",
+      "expected_output": "Correctly refuses optimistic lock on both: append-only ledger gets no version and is separate from current state; stock uses atomic conditional update (stock>=qty with affected-rows check) instead of optimistic lock; ledger index serves user+time query.",
+      "files": [],
+      "expectations": [
+        "Explicitly says the append-only payment ledger should NOT have version/revision, with a reason (never updated)",
+        "Explicitly says the high-QPS stock table should NOT use optimistic lock, with a reason (constant conflicts on hotspot rows)",
+        "Stock deduction uses an atomic conditional UPDATE ... WHERE stock >= deducted amount and checks affected rows",
+        "Payment ledger has an index serving the per-user recent流水 query (user + time/id order)",
+        "Both tables use trend-increasing surrogate PKs and appropriate types (DECIMAL for amounts)"
+      ]
+    }
+  ]
+}
